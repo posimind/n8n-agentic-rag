@@ -1,0 +1,76 @@
+{
+  "name": "07 - MCP Tools",
+  "nodes": [
+    {
+      "parameters": {
+        "toolDescription": "지식 베이스에서 질문과 관련된 문서를 검색하고 답변을 반환합니다.\nquery(string, 필수): 검색할 질문\ntop_k(number, 선택, 기본값 5): 반환할 최대 결과 수"
+      },
+      "id": "mcp-trigger-search",
+      "name": "MCP: search_knowledge_base",
+      "type": "@n8n/n8n-nodes-langchain.mcpTrigger",
+      "typeVersion": 1,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// MCP 트리거 파라미터 추출 및 정규화\nconst input = $input.first().json;\nconst query = input.query || input.body?.query;\nconst topK = input.top_k || input.body?.top_k || 5;\n\nif (!query || typeof query !== 'string' || query.trim() === '') {\n  throw new Error('query 파라미터가 필요합니다.');\n}\n\nreturn [{ json: { query: query.trim(), top_k: Number(topK) } }];"
+      },
+      "id": "normalize-input",
+      "name": "입력 정규화",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:5678/webhook/query",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"query\": \"{{ $json.query }}\",\n  \"top_k\": {{ $json.top_k }}\n}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "call-query-webhook",
+      "name": "Query Webhook 호출",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// MCP 응답 포맷팅: answer + 출처 목록\nconst result = $input.first().json;\nconst answer = result.answer || '결과를 가져오지 못했습니다.';\nconst sources = result.sources || [];\nconst chunksFound = result.chunks_found || 0;\n\nconst sourceText = sources.length > 0\n  ? '\\n\\n참고 출처:\\n' + sources.map((s, i) => `${i + 1}. ${s}`).join('\\n')\n  : '';\n\nreturn [{ json: {\n  text: answer + sourceText,\n  chunks_found: chunksFound,\n  sources\n} }];"
+      },
+      "id": "format-mcp-response",
+      "name": "MCP 응답 포맷팅",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 300]
+    }
+  ],
+  "connections": {
+    "MCP: search_knowledge_base": {
+      "main": [[{ "node": "입력 정규화", "type": "main", "index": 0 }]]
+    },
+    "입력 정규화": {
+      "main": [[{ "node": "Query Webhook 호출", "type": "main", "index": 0 }]]
+    },
+    "Query Webhook 호출": {
+      "main": [[{ "node": "MCP 응답 포맷팅", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "description": "Claude Code / OpenCode 등 외부 에이전트가 MCP(SSE)를 통해 지식 베이스를 검색하는 진입점. 내부적으로 01-query-retrieval 워크플로우의 webhook을 호출합니다."
+  }
+}

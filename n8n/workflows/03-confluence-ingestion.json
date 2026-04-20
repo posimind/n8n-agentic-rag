@@ -1,0 +1,573 @@
+{
+  "name": "03 - Confluence Ingestion",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ingest-confluence",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-confluence",
+      "name": "Webhook: /ingest-confluence",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 입력 검증 및 Confluence page ID 추출\nconst body = $input.first().json.body || $input.first().json;\nconst url = body.url;\nconst recursive = body.recursive !== false; // 기본값: true\nconst maxDepth = parseInt($env.CONFLUENCE_MAX_DEPTH || '5');\n\nif (!url) throw new Error('url 파라미터가 필요합니다.');\n\n// Confluence URL에서 page ID 추출\n// 형태 예시:\n//   /pages/viewpage.action?pageId=12345\n//   /pages/12345/title\n//   /wiki/spaces/SPACE/pages/12345/title\nlet pageId = null;\n\nconst patterns = [\n  /[?&]pageId=(\\d+)/,\n  /\\/pages\\/(\\d+)/,\n  /\\/pages\\/(\\d+)\\//\n];\n\nfor (const pattern of patterns) {\n  const match = url.match(pattern);\n  if (match) { pageId = match[1]; break; }\n}\n\nif (!pageId) {\n  throw new Error(`Confluence page ID를 URL에서 추출할 수 없습니다: ${url}`);\n}\n\nreturn [{ json: { url, page_id: pageId, recursive, max_depth: maxDepth } }];"
+      },
+      "id": "parse-confluence-url",
+      "name": "Confluence URL 파싱",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CONFLUENCE_BASE_URL }}/rest/api/content/={{ $json.page_id }}?expand=body.storage,space,title",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.CONFLUENCE_PAT }}" },
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "options": { "timeout": 30000 }
+      },
+      "id": "fetch-page-content",
+      "name": "Confluence: 페이지 콘텐츠 조회",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Confluence Storage Format(XHTML) → 평문 텍스트 변환\nconst page = $input.first().json;\nconst pageId = $('Confluence URL 파싱').first().json.page_id;\nconst url = $('Confluence URL 파싱').first().json.url;\nconst recursive = $('Confluence URL 파싱').first().json.recursive;\n\nconst title = page.title || 'Untitled';\nconst storageBody = page.body?.storage?.value || '';\nconst space = page.space?.key || '';\n\n// Storage Format 태그 제거 (ac:structured-macro 등 Confluence 특수 태그 포함)\nconst text = storageBody\n  .replace(/<ac:structured-macro[^>]*>[\\s\\S]*?<\\/ac:structured-macro>/gi, '')\n  .replace(/<ac:[^>]+\\/>/gi, '')\n  .replace(/<ac:[^>]+>[\\s\\S]*?<\\/ac:[^\\s>]+>/gi, '')\n  .replace(/<ri:[^>]*\\/>/gi, '')\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/&nbsp;/g, ' ')\n  .replace(/&amp;/g, '&')\n  .replace(/&lt;/g, '<')\n  .replace(/&gt;/g, '>')\n  .replace(/&quot;/g, '\"')\n  .replace(/\\s+/g, ' ')\n  .trim();\n\nreturn [{ json: {\n  page_id: pageId,\n  url,\n  title,\n  space_key: space,\n  text,\n  recursive,\n  // 이미지 첨부파일 조회를 위한 정보\n  fetch_attachments: true\n}}];"
+      },
+      "id": "parse-storage-format",
+      "name": "Storage Format 파싱",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CONFLUENCE_BASE_URL }}/rest/api/content/={{ $json.page_id }}/child/attachment?mediaType=image&limit=20",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.CONFLUENCE_PAT }}" },
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "options": { "timeout": 15000 }
+      },
+      "id": "fetch-attachments",
+      "name": "Confluence: 이미지 첨부파일 조회",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 이미지 첨부파일 URL 목록 추출\nconst attachments = $input.first().json;\nconst pageData = $('Storage Format 파싱').first().json;\nconst results = attachments.results || [];\nconst baseUrl = $env.CONFLUENCE_BASE_URL || '';\n\nconst imgUrls = results.map(att => {\n  const downloadPath = att._links?.download || att.downloadUrl;\n  return downloadPath ? `${baseUrl}${downloadPath}` : null;\n}).filter(Boolean);\n\nreturn [{ json: {\n  ...pageData,\n  attachment_urls: imgUrls\n}}];"
+      },
+      "id": "extract-attachment-urls",
+      "name": "첨부파일 URL 추출",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.attachment_urls.length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ]
+        }
+      },
+      "id": "if-has-attachments",
+      "name": "첨부파일 있음?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1520, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 첨부파일이 없을 때 빈 OCR 결과 생성 (페이지 텍스트만 처리)\nreturn [{ json: { ocr_text: '' } }];"
+      },
+      "id": "no-attachments-passthrough",
+      "name": "첨부파일 없음 처리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 440]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 이미지 URL 목록을 개별 아이템으로 분리\nconst data = $input.first().json;\nconst urls = data.attachment_urls || [];\n\nreturn urls.map(url => ({ json: {\n  img_url: url,\n  page_id: data.page_id,\n  page_text: data.text,\n  page_title: data.title\n}}));"
+      },
+      "id": "split-attachments",
+      "name": "첨부파일 분리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 180]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.img_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.CONFLUENCE_PAT }}" }
+          ]
+        },
+        "options": {
+          "timeout": 15000,
+          "response": { "response": { "responseFormat": "file" } }
+        }
+      },
+      "id": "download-attachment",
+      "name": "첨부파일 다운로드",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1740, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.VISION_LLM_BASE_URL }}/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.VISION_LLM_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.VISION_LLM_MODEL }}\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"이 Confluence 문서의 첨부 이미지를 분석하세요. 차트, 다이어그램, 스크린샷, 텍스트가 포함된 이미지라면 모든 내용을 상세히 텍스트로 추출해주세요.\"\n        },\n        {\n          \"type\": \"image_url\",\n          \"image_url\": {\n            \"url\": \"data:image/jpeg;base64,{{ $binary.data.data }}\"\n          }\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 1000\n}",
+        "options": {}
+      },
+      "id": "vision-attachment",
+      "name": "Vision LLM: 첨부파일 분석",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ocrText = $input.first().json.choices?.[0]?.message?.content || '';\nreturn [{ json: { ocr_text: ocrText } }];"
+      },
+      "id": "extract-attachment-ocr",
+      "name": "첨부파일 OCR 추출",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2180, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 페이지 텍스트 + 첨부파일 OCR 병합\nconst pageData = $('첨부파일 URL 추출').first().json;\nconst ocrItems = $input.all();\n\nconst ocrTexts = ocrItems\n  .map(item => item.json.ocr_text)\n  .filter(t => t && t.trim());\n\nconst combinedText = pageData.text + (ocrTexts.length > 0\n  ? '\\n\\n[첨부 이미지 내용]\\n' + ocrTexts.join('\\n---\\n')\n  : '');\n\nreturn [{ json: {\n  page_id: pageData.page_id,\n  url: pageData.url,\n  title: pageData.title,\n  space_key: pageData.space_key,\n  combined_text: combinedText,\n  recursive: pageData.recursive\n}}];"
+      },
+      "id": "merge-page-content",
+      "name": "페이지 콘텐츠 병합",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2400, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SHA256 hash 계산\nconst crypto = require('crypto');\nconst data = $input.first().json;\nconst hash = crypto.createHash('sha256').update(data.combined_text || '').digest('hex');\n\nreturn [{ json: { ...data, content_hash: hash } }];"
+      },
+      "id": "hash-page",
+      "name": "Page Hash 계산",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2620, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, content_hash FROM sources WHERE url = $1 AND type = 'confluence' LIMIT 1",
+        "options": { "queryParams": "={{ [$json.url] }}" }
+      },
+      "id": "check-confluence-hash",
+      "name": "기존 Hash 조회",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2840, 300],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const existing = $input.first().json;\nconst pageData = $('Page Hash 계산').first().json;\n\nconst rec = Array.isArray(existing) ? existing[0] : existing;\nconst needsReindex = !rec?.id || rec.content_hash !== pageData.content_hash;\n\nreturn [{ json: {\n  ...pageData,\n  source_id: rec?.id || null,\n  needs_reindex: needsReindex\n}}];"
+      },
+      "id": "check-confluence-change",
+      "name": "변경 여부 확인",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3060, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needs_reindex }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "if-page-changed",
+      "name": "페이지 변경?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [3280, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 텍스트 청킹 (1000자, overlap 200자)\nconst data = $json;\nconst text = data.combined_text || '';\nconst chunkSize = 1000;\nconst overlap = 200;\n\nconst chunks = [];\nlet start = 0;\nwhile (start < text.length) {\n  const chunk = text.slice(start, start + chunkSize).trim();\n  if (chunk.length > 50) chunks.push(chunk);\n  start += chunkSize - overlap;\n}\n\nreturn [{ json: { ...data, chunks, total_chunks: chunks.length } }];"
+      },
+      "id": "chunk-confluence",
+      "name": "Confluence 텍스트 청킹",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3500, 180]
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "table": { "value": "sources" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "type": "confluence",
+            "url": "={{ $json.url }}",
+            "title": "={{ $json.title }}",
+            "content_hash": "={{ $json.content_hash }}",
+            "status": "active",
+            "confluence_recursive": "={{ $json.recursive }}",
+            "last_checked": "={{ new Date().toISOString() }}",
+            "last_updated": "={{ new Date().toISOString() }}",
+            "metadata": "={{ JSON.stringify({ space_key: $json.space_key, page_id: $json.page_id }) }}"
+          }
+        },
+        "options": { "conflictColumns": ["url"], "returnFields": "id" }
+      },
+      "id": "upsert-confluence-source",
+      "name": "Source DB 등록",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3720, 180],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Qdrant 기존 포인트 삭제 요청 준비\nconst sourceId = $input.first().json[0]?.id || $('변경 여부 확인').first().json.source_id;\nif (!sourceId) return [{ json: { skip_delete: true } }];\nreturn [{ json: { source_id: sourceId } }];"
+      },
+      "id": "prep-delete-confluence",
+      "name": "Qdrant 삭제 준비",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3940, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://qdrant:6333/collections/knowledge_base/points/delete",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filter\": {\n    \"must\": [{ \"key\": \"source_id\", \"match\": { \"value\": \"{{ $json.source_id }}\" } }]\n  }\n}",
+        "options": {}
+      },
+      "id": "qdrant-delete-confluence",
+      "name": "Qdrant: 기존 포인트 삭제",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [4160, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 청크를 개별 아이템으로 분리\nconst sourceId = $('Source DB 등록').first().json[0]?.id;\nconst data = $('Confluence 텍스트 청킹').first().json;\n\nreturn data.chunks.map((chunk, i) => ({ json: {\n  source_id: sourceId,\n  chunk_index: i,\n  text: chunk,\n  url: data.url,\n  title: data.title,\n  space_key: data.space_key\n}}));"
+      },
+      "id": "split-confluence-chunks",
+      "name": "청크 분리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4380, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_HOST }}/api/embeddings",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\"model\": \"{{ $env.EMBEDDING_MODEL }}\", \"prompt\": \"{{ $json.text }}\"}",
+        "options": {}
+      },
+      "id": "embed-confluence-chunks",
+      "name": "Ollama: 청크 임베딩",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [4600, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "const embedding = $input.first().json.embedding;\nconst chunk = $('청크 분리').item.json;\nreturn [{ json: {\n  point_id: require('crypto').randomUUID(),\n  vector: embedding,\n  source_id: chunk.source_id,\n  chunk_index: chunk.chunk_index,\n  text: chunk.text,\n  url: chunk.url,\n  title: chunk.title,\n  space_key: chunk.space_key\n}}];"
+      },
+      "id": "prep-confluence-point",
+      "name": "Qdrant 포인트 준비",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4820, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 배치 upsert용으로 집계\nconst allItems = $input.all();\nconst points = allItems.map(item => ({\n  id: item.json.point_id,\n  vector: item.json.vector,\n  payload: {\n    source_id: item.json.source_id,\n    source_type: 'confluence',\n    url: item.json.url,\n    title: item.json.title,\n    space_key: item.json.space_key,\n    chunk_index: item.json.chunk_index,\n    text: item.json.text,\n    status: 'active',\n    updated_at: new Date().toISOString()\n  }\n}));\n\nreturn [{ json: { points, count: points.length } }];"
+      },
+      "id": "aggregate-confluence-points",
+      "name": "배치 집계",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [5040, 180]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "http://qdrant:6333/collections/knowledge_base/points",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\"points\": {{ JSON.stringify($json.points) }}}",
+        "options": {}
+      },
+      "id": "qdrant-upsert-confluence",
+      "name": "Qdrant: 포인트 Upsert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [5260, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $('Confluence URL 파싱').first().json.recursive }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "if-recursive",
+      "name": "하위 페이지 조회?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [3500, 420]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CONFLUENCE_BASE_URL }}/rest/api/content/={{ $('Confluence URL 파싱').first().json.page_id }}/descendant?type=page&limit=200&expand=title",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.CONFLUENCE_PAT }}" },
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "options": { "timeout": 30000 }
+      },
+      "id": "fetch-descendants",
+      "name": "Confluence: 하위 페이지 전체 조회",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3720, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 하위 페이지를 개별 webhook 호출용으로 분리\nconst descendants = $input.first().json;\nconst pages = descendants.page?.results || [];\nconst baseUrl = $env.CONFLUENCE_BASE_URL || '';\n\nreturn pages.map(page => ({ json: {\n  page_id: page.id,\n  page_title: page.title,\n  page_url: `${baseUrl}/pages/${page.id}/${encodeURIComponent(page.title || 'page')}`\n}}));"
+      },
+      "id": "split-descendants",
+      "name": "하위 페이지 분리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3940, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://n8n:5678/webhook/ingest-confluence",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-Webhook-Secret", "value": "={{ $env.WEBHOOK_SECRET }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"url\": \"{{ $json.page_url }}\",\n  \"recursive\": false\n}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "trigger-child-ingest",
+      "name": "하위 페이지 개별 인제스트",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [4160, 420]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"success\": true, \"message\": \"Confluence 페이지 인덱싱 완료\", \"page_id\": \"{{ $('Confluence URL 파싱').first().json.page_id }}\", \"recursive\": {{ $('Confluence URL 파싱').first().json.recursive }}}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-confluence-ok",
+      "name": "완료 응답",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [4380, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"success\": true, \"message\": \"변경 없음 - 인덱싱 건너뜀\", \"page_id\": \"{{ $('Confluence URL 파싱').first().json.page_id }}\"}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-no-change-confluence",
+      "name": "변경 없음 응답",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [3720, 600]
+    }
+  ],
+  "connections": {
+    "Webhook: /ingest-confluence": {
+      "main": [[{ "node": "Confluence URL 파싱", "type": "main", "index": 0 }]]
+    },
+    "Confluence URL 파싱": {
+      "main": [[{ "node": "Confluence: 페이지 콘텐츠 조회", "type": "main", "index": 0 }]]
+    },
+    "Confluence: 페이지 콘텐츠 조회": {
+      "main": [[{ "node": "Storage Format 파싱", "type": "main", "index": 0 }]]
+    },
+    "Storage Format 파싱": {
+      "main": [[{ "node": "Confluence: 이미지 첨부파일 조회", "type": "main", "index": 0 }]]
+    },
+    "Confluence: 이미지 첨부파일 조회": {
+      "main": [[{ "node": "첨부파일 URL 추출", "type": "main", "index": 0 }]]
+    },
+    "첨부파일 URL 추출": {
+      "main": [[{ "node": "첨부파일 있음?", "type": "main", "index": 0 }]]
+    },
+    "첨부파일 있음?": {
+      "main": [
+        [{ "node": "첨부파일 분리", "type": "main", "index": 0 }],
+        [{ "node": "첨부파일 없음 처리", "type": "main", "index": 0 }]
+      ]
+    },
+    "첨부파일 없음 처리": {
+      "main": [[{ "node": "페이지 콘텐츠 병합", "type": "main", "index": 0 }]]
+    },
+    "첨부파일 분리": {
+      "main": [[{ "node": "첨부파일 다운로드", "type": "main", "index": 0 }]]
+    },
+    "첨부파일 다운로드": {
+      "main": [[{ "node": "Vision LLM: 첨부파일 분석", "type": "main", "index": 0 }]]
+    },
+    "Vision LLM: 첨부파일 분석": {
+      "main": [[{ "node": "첨부파일 OCR 추출", "type": "main", "index": 0 }]]
+    },
+    "첨부파일 OCR 추출": {
+      "main": [[{ "node": "페이지 콘텐츠 병합", "type": "main", "index": 0 }]]
+    },
+    "페이지 콘텐츠 병합": {
+      "main": [[{ "node": "Page Hash 계산", "type": "main", "index": 0 }]]
+    },
+    "Page Hash 계산": {
+      "main": [[{ "node": "기존 Hash 조회", "type": "main", "index": 0 }]]
+    },
+    "기존 Hash 조회": {
+      "main": [[{ "node": "변경 여부 확인", "type": "main", "index": 0 }]]
+    },
+    "변경 여부 확인": {
+      "main": [[{ "node": "페이지 변경?", "type": "main", "index": 0 }]]
+    },
+    "페이지 변경?": {
+      "main": [
+        [
+          { "node": "Confluence 텍스트 청킹", "type": "main", "index": 0 },
+          { "node": "하위 페이지 조회?", "type": "main", "index": 0 }
+        ],
+        [{ "node": "하위 페이지 조회?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Confluence 텍스트 청킹": {
+      "main": [[{ "node": "Source DB 등록", "type": "main", "index": 0 }]]
+    },
+    "Source DB 등록": {
+      "main": [[{ "node": "Qdrant 삭제 준비", "type": "main", "index": 0 }]]
+    },
+    "Qdrant 삭제 준비": {
+      "main": [[{ "node": "Qdrant: 기존 포인트 삭제", "type": "main", "index": 0 }]]
+    },
+    "Qdrant: 기존 포인트 삭제": {
+      "main": [[{ "node": "청크 분리", "type": "main", "index": 0 }]]
+    },
+    "청크 분리": {
+      "main": [[{ "node": "Ollama: 청크 임베딩", "type": "main", "index": 0 }]]
+    },
+    "Ollama: 청크 임베딩": {
+      "main": [[{ "node": "Qdrant 포인트 준비", "type": "main", "index": 0 }]]
+    },
+    "Qdrant 포인트 준비": {
+      "main": [[{ "node": "배치 집계", "type": "main", "index": 0 }]]
+    },
+    "배치 집계": {
+      "main": [[{ "node": "Qdrant: 포인트 Upsert", "type": "main", "index": 0 }]]
+    },
+    "Qdrant: 포인트 Upsert": {
+      "main": [[{ "node": "완료 응답", "type": "main", "index": 0 }]]
+    },
+    "하위 페이지 조회?": {
+      "main": [
+        [{ "node": "Confluence: 하위 페이지 전체 조회", "type": "main", "index": 0 }],
+        [{ "node": "변경 없음 응답", "type": "main", "index": 0 }]
+      ]
+    },
+    "Confluence: 하위 페이지 전체 조회": {
+      "main": [[{ "node": "하위 페이지 분리", "type": "main", "index": 0 }]]
+    },
+    "하위 페이지 분리": {
+      "main": [[{ "node": "하위 페이지 개별 인제스트", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "meta": {
+    "description": "Confluence 페이지를 PAT 인증으로 조회하고 Storage Format 파싱, 첨부 이미지 OCR, 하위 페이지 recursive 인덱싱을 수행합니다."
+  }
+}

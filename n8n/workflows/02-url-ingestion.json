@@ -1,0 +1,526 @@
+{
+  "name": "02 - URL Ingestion",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ingest-url",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-ingest-url",
+      "name": "Webhook: /ingest-url",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 입력 검증 및 URL 타입 감지\nconst body = $input.first().json.body || $input.first().json;\nconst url = body.url;\nconst title = body.title || url;\n\nif (!url || typeof url !== 'string') {\n  throw new Error('url 파라미터가 필요합니다.');\n}\n\nconst confluenceBaseUrl = $env.CONFLUENCE_BASE_URL || '';\nconst isConfluence = url.includes('atlassian.net') ||\n  (confluenceBaseUrl && url.startsWith(confluenceBaseUrl));\n\nreturn [{ json: { url, title, is_confluence: isConfluence } }];"
+      },
+      "id": "detect-url-type",
+      "name": "URL 타입 감지",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.is_confluence }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "if-confluence",
+      "name": "Confluence 여부",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "User-Agent", "value": "Mozilla/5.0 (compatible; n8n-rag-bot/1.0)" },
+            { "name": "Accept", "value": "text/html,application/xhtml+xml" }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "redirect": { "redirect": { "followRedirects": true, "maxRedirects": 5 } }
+        }
+      },
+      "id": "fetch-html",
+      "name": "HTML 다운로드",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [860, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// HTML에서 텍스트와 이미지 URL 추출\nconst html = $input.first().json.data || $input.first().json;\nconst pageUrl = $('URL 타입 감지').first().json.url;\n\nconst htmlStr = typeof html === 'string' ? html : JSON.stringify(html);\n\n// 태그 제거하여 텍스트 추출\nlet text = htmlStr\n  .replace(/<script[^>]*>[\\s\\S]*?<\\/script>/gi, '')\n  .replace(/<style[^>]*>[\\s\\S]*?<\\/style>/gi, '')\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/&nbsp;/g, ' ')\n  .replace(/&amp;/g, '&')\n  .replace(/&lt;/g, '<')\n  .replace(/&gt;/g, '>')\n  .replace(/&quot;/g, '\"')\n  .replace(/\\s+/g, ' ')\n  .trim();\n\n// img src 추출 (best-effort)\nconst imgRegex = /<img[^>]+src=[\"']([^\"']+)[\"']/gi;\nconst imgUrls = [];\nlet match;\nwhile ((match = imgRegex.exec(htmlStr)) !== null) {\n  const src = match[1];\n  if (!src.startsWith('data:')) {\n    try {\n      const absUrl = new URL(src, pageUrl).href;\n      imgUrls.push(absUrl);\n    } catch (e) {\n      // 상대경로 파싱 실패 시 무시\n    }\n  }\n}\n\n// 최대 10개 이미지만 처리 (과부하 방지)\nconst limitedImgUrls = imgUrls.slice(0, 10);\n\nreturn [{ json: {\n  text,\n  img_urls: limitedImgUrls,\n  url: pageUrl,\n  title: $('URL 타입 감지').first().json.title\n}}];"
+      },
+      "id": "parse-html",
+      "name": "HTML 파싱",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.img_urls.length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ]
+        }
+      },
+      "id": "if-has-images",
+      "name": "이미지 있음?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1300, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 이미지가 없는 경우 직접 Hash 계산 단계로 전달\nconst data = $input.first().json;\nreturn [{ json: {\n  combined_text: data.text,\n  url: data.url,\n  title: data.title\n}}];"
+      },
+      "id": "no-image-merge",
+      "name": "이미지 없음 처리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 이미지 URL 목록을 개별 아이템으로 분리\nconst data = $input.first().json;\nconst imgUrls = data.img_urls || [];\n\nif (imgUrls.length === 0) {\n  return [];\n}\n\nreturn imgUrls.map(url => ({ json: {\n  img_url: url,\n  parent_text: data.text,\n  parent_url: data.url,\n  parent_title: data.title\n}}));"
+      },
+      "id": "split-images",
+      "name": "이미지 URL 분리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 100]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.img_url }}",
+        "options": {
+          "timeout": 15000,
+          "response": { "response": { "responseFormat": "file" } }
+        }
+      },
+      "id": "download-image",
+      "name": "이미지 다운로드",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1740, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 이미지를 base64로 변환 후 Vision LLM 요청 준비\nconst binaryData = $input.first().binary?.data;\nif (!binaryData) {\n  return [{ json: { ocr_text: '', img_url: $json.img_url } }];\n}\n\nconst base64 = binaryData.data;\nconst mimeType = binaryData.mimeType || 'image/jpeg';\n\nreturn [{ json: {\n  base64,\n  mime_type: mimeType,\n  img_url: $json.img_url\n}}];"
+      },
+      "id": "prepare-vision",
+      "name": "Vision 요청 준비",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1960, 100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.VISION_LLM_BASE_URL }}/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.VISION_LLM_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.VISION_LLM_MODEL }}\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"이 이미지의 내용을 상세히 설명해주세요. 텍스트, 차트, 그래프, 다이어그램이 있으면 내용을 모두 텍스트로 추출해주세요. 기술 문서나 설명도의 경우 기술적 내용을 중점으로 서술하세요.\"\n        },\n        {\n          \"type\": \"image_url\",\n          \"image_url\": {\n            \"url\": \"data:{{ $json.mime_type }};base64,{{ $json.base64 }}\"\n          }\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 1000\n}",
+        "options": {}
+      },
+      "id": "vision-llm",
+      "name": "Vision LLM: 이미지 분석",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2180, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Vision LLM 결과에서 텍스트 추출\nconst response = $input.first().json;\nconst ocrText = response.choices?.[0]?.message?.content || '';\nreturn [{ json: { ocr_text: ocrText, img_url: $json.img_url } }];"
+      },
+      "id": "extract-ocr",
+      "name": "OCR 텍스트 추출",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2400, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 모든 이미지 OCR 결과 + 원본 텍스트 병합\nconst htmlData = $('HTML 파싱').first().json;\nconst ocrItems = $input.all();\n\nconst ocrTexts = ocrItems\n  .map(item => item.json.ocr_text)\n  .filter(t => t && t.trim().length > 0);\n\nconst combinedText = htmlData.text + (ocrTexts.length > 0\n  ? '\\n\\n[이미지 분석 내용]\\n' + ocrTexts.join('\\n---\\n')\n  : '');\n\nreturn [{ json: {\n  combined_text: combinedText,\n  url: htmlData.url,\n  title: htmlData.title\n}}];"
+      },
+      "id": "merge-ocr",
+      "name": "OCR + 텍스트 병합",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2620, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SHA256 해시 계산 + 기존 소스 조회용 데이터 준비\nconst crypto = require('crypto');\nconst data = $input.first().json;\n\nconst hash = crypto.createHash('sha256').update(data.combined_text || '').digest('hex');\n\nreturn [{ json: {\n  url: data.url,\n  title: data.title,\n  combined_text: data.combined_text,\n  content_hash: hash\n}}];"
+      },
+      "id": "compute-hash",
+      "name": "Hash 계산",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2840, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, content_hash, status FROM sources WHERE url = $1 AND type = 'web' LIMIT 1",
+        "options": {
+          "queryParams": "={{ [$json.url] }}"
+        }
+      },
+      "id": "check-existing-hash",
+      "name": "기존 Hash 조회",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3060, 200],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// 해시 변경 여부 확인\nconst existing = $input.first().json;\nconst newHash = $('Hash 계산').first().json.content_hash;\nconst url = $('Hash 계산').first().json.url;\n\nconst existingRecord = Array.isArray(existing) ? existing[0] : existing;\nconst existingHash = existingRecord?.content_hash;\nconst sourceId = existingRecord?.id;\nconst isNew = !existingRecord || !existingRecord.id;\nconst hashChanged = !existingHash || existingHash !== newHash;\n\nreturn [{ json: {\n  url,\n  title: $('Hash 계산').first().json.title,\n  combined_text: $('Hash 계산').first().json.combined_text,\n  new_hash: newHash,\n  source_id: sourceId || null,\n  is_new: isNew,\n  hash_changed: hashChanged,\n  needs_reindex: isNew || hashChanged\n}}];"
+      },
+      "id": "compare-hash",
+      "name": "Hash 변경 여부 확인",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3280, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needs_reindex }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "if-needs-reindex",
+      "name": "재인덱싱 필요?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [3500, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sources SET last_checked = NOW() WHERE id = $1",
+        "options": { "queryParams": "={{ [$json.source_id] }}" }
+      },
+      "id": "update-checked-only",
+      "name": "last_checked만 업데이트",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3720, 380],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// 텍스트를 청크로 분할 (Recursive Character Text Splitter)\nconst text = $json.combined_text || '';\nconst chunkSize = 1000;\nconst overlap = 200;\n\nif (!text || text.trim().length === 0) {\n  throw new Error('인덱싱할 텍스트가 없습니다.');\n}\n\nconst chunks = [];\nlet start = 0;\nwhile (start < text.length) {\n  const end = Math.min(start + chunkSize, text.length);\n  const chunk = text.slice(start, end).trim();\n  if (chunk.length > 50) { // 너무 짧은 청크 제외\n    chunks.push(chunk);\n  }\n  start += chunkSize - overlap;\n}\n\nreturn [{ json: {\n  chunks,\n  url: $json.url,\n  title: $json.title,\n  new_hash: $json.new_hash,\n  source_id: $json.source_id,\n  is_new: $json.is_new,\n  total_chunks: chunks.length\n}}];"
+      },
+      "id": "chunk-text",
+      "name": "텍스트 청킹",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3720, 100]
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "table": { "value": "sources" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "type": "web",
+            "url": "={{ $json.url }}",
+            "title": "={{ $json.title }}",
+            "content_hash": "={{ $json.new_hash }}",
+            "status": "active",
+            "last_checked": "={{ new Date().toISOString() }}",
+            "last_updated": "={{ new Date().toISOString() }}"
+          }
+        },
+        "options": {
+          "conflictColumns": ["url"],
+          "returnFields": "id"
+        }
+      },
+      "id": "upsert-source",
+      "name": "Source DB 등록/업데이트",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3940, 100],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// 청크와 source_id를 개별 아이템으로 분리\nconst sourceId = $input.first().json[0]?.id || $('텍스트 청킹').first().json.source_id;\nconst chunks = $('텍스트 청킹').first().json.chunks;\nconst url = $('텍스트 청킹').first().json.url;\nconst title = $('텍스트 청킹').first().json.title;\n\nreturn chunks.map((chunk, index) => ({ json: {\n  source_id: sourceId,\n  chunk_index: index,\n  total_chunks: chunks.length,\n  text: chunk,\n  url,\n  title\n}}));"
+      },
+      "id": "split-chunks",
+      "name": "청크 분리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4160, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 이전 source_id의 기존 Qdrant 포인트 삭제\nconst sourceId = $('청크 분리').first().json.source_id;\nif (!sourceId) return [{ json: { skipped: true } }];\nreturn [{ json: { source_id: sourceId } }];"
+      },
+      "id": "prepare-qdrant-delete",
+      "name": "Qdrant 삭제 준비",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3720, -60]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://qdrant:6333/collections/knowledge_base/points/delete",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filter\": {\n    \"must\": [\n      { \"key\": \"source_id\", \"match\": { \"value\": \"{{ $json.source_id }}\" } }\n    ]\n  }\n}",
+        "options": {}
+      },
+      "id": "qdrant-delete-old",
+      "name": "Qdrant: 기존 포인트 삭제",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3940, -60]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_HOST }}/api/embeddings",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.EMBEDDING_MODEL }}\",\n  \"prompt\": \"{{ $json.text }}\"\n}",
+        "options": {}
+      },
+      "id": "embed-chunks",
+      "name": "Ollama: 청크 임베딩",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [4380, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 임베딩 결과를 Qdrant upsert 형식으로 변환\nconst embedding = $input.first().json.embedding;\nconst prevChunk = $('청크 분리').item.json;\n\nconst pointId = require('crypto').randomUUID();\n\nreturn [{ json: {\n  point_id: pointId,\n  vector: embedding,\n  source_id: prevChunk.source_id,\n  chunk_index: prevChunk.chunk_index,\n  text: prevChunk.text,\n  url: prevChunk.url,\n  title: prevChunk.title\n}}];"
+      },
+      "id": "prepare-qdrant-point",
+      "name": "Qdrant 포인트 준비",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4600, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 모든 청크의 Qdrant 포인트를 배치로 upsert\nconst allItems = $input.all();\nconst points = allItems.map(item => ({\n  id: item.json.point_id,\n  vector: item.json.vector,\n  payload: {\n    source_id: item.json.source_id,\n    source_type: 'web',\n    url: item.json.url,\n    title: item.json.title,\n    chunk_index: item.json.chunk_index,\n    text: item.json.text,\n    status: 'active',\n    updated_at: new Date().toISOString()\n  }\n}));\n\nreturn [{ json: { points, count: points.length } }];"
+      },
+      "id": "batch-qdrant-points",
+      "name": "Qdrant 배치 준비",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4820, 100]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "http://qdrant:6333/collections/knowledge_base/points",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"points\": {{ JSON.stringify($json.points) }}\n}",
+        "options": {}
+      },
+      "id": "qdrant-upsert",
+      "name": "Qdrant: 포인트 Upsert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [5040, 100]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"success\": true, \"message\": \"인덱싱 완료\", \"url\": \"{{ $('텍스트 청킹').first().json.url }}\", \"chunks\": {{ $('텍스트 청킹').first().json.total_chunks }}}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-success",
+      "name": "성공 응답",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [5260, 100]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"success\": true, \"message\": \"변경 없음 - 인덱싱 건너뜀\", \"url\": \"{{ $json.url }}\"}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-no-change",
+      "name": "변경 없음 응답",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [3940, 380]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"success\": true, \"message\": \"Confluence URL은 03-confluence-ingestion 워크플로우를 사용하세요\", \"url\": \"{{ $json.url }}\"}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-confluence-redirect",
+      "name": "Confluence 안내 응답",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [860, 440]
+    }
+  ],
+  "connections": {
+    "Webhook: /ingest-url": {
+      "main": [[{ "node": "URL 타입 감지", "type": "main", "index": 0 }]]
+    },
+    "URL 타입 감지": {
+      "main": [[{ "node": "Confluence 여부", "type": "main", "index": 0 }]]
+    },
+    "Confluence 여부": {
+      "main": [
+        [{ "node": "Confluence 안내 응답", "type": "main", "index": 0 }],
+        [{ "node": "HTML 다운로드", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTML 다운로드": {
+      "main": [[{ "node": "HTML 파싱", "type": "main", "index": 0 }]]
+    },
+    "HTML 파싱": {
+      "main": [[{ "node": "이미지 있음?", "type": "main", "index": 0 }]]
+    },
+    "이미지 있음?": {
+      "main": [
+        [{ "node": "이미지 URL 분리", "type": "main", "index": 0 }],
+        [{ "node": "이미지 없음 처리", "type": "main", "index": 0 }]
+      ]
+    },
+    "이미지 없음 처리": {
+      "main": [[{ "node": "Hash 계산", "type": "main", "index": 0 }]]
+    },
+    "이미지 URL 분리": {
+      "main": [[{ "node": "이미지 다운로드", "type": "main", "index": 0 }]]
+    },
+    "이미지 다운로드": {
+      "main": [[{ "node": "Vision 요청 준비", "type": "main", "index": 0 }]]
+    },
+    "Vision 요청 준비": {
+      "main": [[{ "node": "Vision LLM: 이미지 분석", "type": "main", "index": 0 }]]
+    },
+    "Vision LLM: 이미지 분석": {
+      "main": [[{ "node": "OCR 텍스트 추출", "type": "main", "index": 0 }]]
+    },
+    "OCR 텍스트 추출": {
+      "main": [[{ "node": "OCR + 텍스트 병합", "type": "main", "index": 0 }]]
+    },
+    "OCR + 텍스트 병합": {
+      "main": [[{ "node": "Hash 계산", "type": "main", "index": 0 }]]
+    },
+    "Hash 계산": {
+      "main": [[{ "node": "기존 Hash 조회", "type": "main", "index": 0 }]]
+    },
+    "기존 Hash 조회": {
+      "main": [[{ "node": "Hash 변경 여부 확인", "type": "main", "index": 0 }]]
+    },
+    "Hash 변경 여부 확인": {
+      "main": [[{ "node": "재인덱싱 필요?", "type": "main", "index": 0 }]]
+    },
+    "재인덱싱 필요?": {
+      "main": [
+        [{ "node": "텍스트 청킹", "type": "main", "index": 0 }],
+        [{ "node": "last_checked만 업데이트", "type": "main", "index": 0 }]
+      ]
+    },
+    "last_checked만 업데이트": {
+      "main": [[{ "node": "변경 없음 응답", "type": "main", "index": 0 }]]
+    },
+    "텍스트 청킹": {
+      "main": [
+        [{ "node": "Qdrant 삭제 준비", "type": "main", "index": 0 }]
+      ]
+    },
+    "Qdrant 삭제 준비": {
+      "main": [[{ "node": "Qdrant: 기존 포인트 삭제", "type": "main", "index": 0 }]]
+    },
+    "Qdrant: 기존 포인트 삭제": {
+      "main": [[{ "node": "Source DB 등록/업데이트", "type": "main", "index": 0 }]]
+    },
+    "Source DB 등록/업데이트": {
+      "main": [[{ "node": "청크 분리", "type": "main", "index": 0 }]]
+    },
+    "청크 분리": {
+      "main": [[{ "node": "Ollama: 청크 임베딩", "type": "main", "index": 0 }]]
+    },
+    "Ollama: 청크 임베딩": {
+      "main": [[{ "node": "Qdrant 포인트 준비", "type": "main", "index": 0 }]]
+    },
+    "Qdrant 포인트 준비": {
+      "main": [[{ "node": "Qdrant 배치 준비", "type": "main", "index": 0 }]]
+    },
+    "Qdrant 배치 준비": {
+      "main": [[{ "node": "Qdrant: 포인트 Upsert", "type": "main", "index": 0 }]]
+    },
+    "Qdrant: 포인트 Upsert": {
+      "main": [[{ "node": "성공 응답", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "meta": {
+    "description": "URL을 받아 HTML 파싱, 이미지 OCR, 청킹, 임베딩 후 Qdrant에 저장합니다. MCP tool: ingest_url"
+  }
+}

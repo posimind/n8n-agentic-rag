@@ -1,0 +1,292 @@
+{
+  "name": "06 - Source Management",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "sources",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-sources",
+      "name": "Webhook: /sources",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "sources",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-sources-get",
+      "name": "Webhook: GET /sources",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 520]
+    },
+    {
+      "parameters": {
+        "jsCode": "// POST body에서 action 추출\nconst body = $input.first().json.body || $input.first().json;\nconst action = (body.action || '').toLowerCase();\n\nif (!action) {\n  throw new Error('action 필드가 필요합니다. (update | delete)');\n}\nif (!['update', 'delete'].includes(action)) {\n  throw new Error(`지원하지 않는 action: ${action}. 사용 가능: update, delete`);\n}\n\nreturn [{ json: { ...body, action } }];"
+      },
+      "id": "parse-action",
+      "name": "Action 파싱",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "rules": [
+            {
+              "outputKey": "update",
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "update",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              }
+            },
+            {
+              "outputKey": "delete",
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "delete",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "route-action",
+      "name": "Action 라우팅",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT s.id, s.type, s.url, s.title, s.status, s.content_hash, s.confluence_recursive, s.last_checked, s.last_updated, s.created_at, s.metadata, COUNT(sc.id) as chunk_count FROM sources s LEFT JOIN source_chunks sc ON s.id = sc.source_id GROUP BY s.id ORDER BY s.created_at DESC"
+      },
+      "id": "list-sources",
+      "name": "소스 목록 조회",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [420, 520],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const sources = $input.all().map(item => ({\n  id: item.json.id,\n  type: item.json.type,\n  url: item.json.url,\n  title: item.json.title,\n  status: item.json.status,\n  chunk_count: parseInt(item.json.chunk_count || 0),\n  confluence_recursive: item.json.confluence_recursive,\n  last_checked: item.json.last_checked,\n  last_updated: item.json.last_updated,\n  created_at: item.json.created_at,\n  metadata: item.json.metadata\n}));\n\nreturn [{ json: { success: true, count: sources.length, sources } }];"
+      },
+      "id": "format-sources",
+      "name": "소스 목록 포맷",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [640, 520]
+    },
+    {
+      "parameters": {
+        "jsCode": "// update: source_id와 새 status 파싱\nconst body = $json;\nconst sourceId = body.source_id;\nconst newStatus = body.status;\n\nif (!sourceId) throw new Error('source_id가 필요합니다.');\nif (!newStatus || !['active', 'disabled'].includes(newStatus)) {\n  throw new Error('status는 active 또는 disabled 이어야 합니다.');\n}\n\nreturn [{ json: { source_id: sourceId, new_status: newStatus } }];"
+      },
+      "id": "parse-update",
+      "name": "Update 파라미터 파싱",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 180]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sources SET status = $1, last_checked = NOW() WHERE id = $2 RETURNING id, status",
+        "options": { "queryParams": "={{ [$json.new_status, $json.source_id] }}" }
+      },
+      "id": "update-status",
+      "name": "Status 업데이트",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1080, 180],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://qdrant:6333/collections/knowledge_base/points/payload",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"payload\": { \"status\": \"{{ $('Update 파라미터 파싱').first().json.new_status }}\" },\n  \"filter\": {\n    \"must\": [{ \"key\": \"source_id\", \"match\": { \"value\": \"{{ $('Update 파라미터 파싱').first().json.source_id }}\" } }]\n  }\n}",
+        "options": {}
+      },
+      "id": "sync-qdrant-status",
+      "name": "Qdrant Status 동기화",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1300, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "const result = $('Status 업데이트').first().json;\nconst sourceId = result[0]?.id || $('Update 파라미터 파싱').first().json.source_id;\nconst newStatus = result[0]?.status || $('Update 파라미터 파싱').first().json.new_status;\n\nreturn [{ json: {\n  success: true,\n  message: `소스 상태 변경: ${newStatus}`,\n  source_id: sourceId,\n  status: newStatus\n}}];"
+      },
+      "id": "format-update-response",
+      "name": "Update 응답 구성",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// delete: source_id 파싱\nconst body = $json;\nconst sourceId = body.source_id;\n\nif (!sourceId) throw new Error('source_id가 필요합니다.');\n\nreturn [{ json: { source_id: sourceId } }];"
+      },
+      "id": "parse-delete",
+      "name": "Delete 파라미터 파싱",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://qdrant:6333/collections/knowledge_base/points/delete",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filter\": {\n    \"must\": [{ \"key\": \"source_id\", \"match\": { \"value\": \"{{ $json.source_id }}\" } }]\n  }\n}",
+        "options": {}
+      },
+      "id": "delete-qdrant-points",
+      "name": "Qdrant 포인트 삭제",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM sources WHERE id = $1 RETURNING id",
+        "options": { "queryParams": "={{ [$('Delete 파라미터 파싱').first().json.source_id] }}" }
+      },
+      "id": "delete-source-db",
+      "name": "Source DB 삭제",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1300, 420],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: {\n  success: true,\n  message: '소스 삭제 완료',\n  source_id: $('Delete 파라미터 파싱').first().json.source_id\n}}];"
+      },
+      "id": "format-delete-response",
+      "name": "Delete 응답 구성",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 420]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-list",
+      "name": "응답 (목록)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [860, 520]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-update",
+      "name": "응답 (Update)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1740, 180]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-delete",
+      "name": "응답 (Delete)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1740, 420]
+    }
+  ],
+  "connections": {
+    "Webhook: /sources": {
+      "main": [[{ "node": "Action 파싱", "type": "main", "index": 0 }]]
+    },
+    "Webhook: GET /sources": {
+      "main": [[{ "node": "소스 목록 조회", "type": "main", "index": 0 }]]
+    },
+    "Action 파싱": {
+      "main": [[{ "node": "Action 라우팅", "type": "main", "index": 0 }]]
+    },
+    "Action 라우팅": {
+      "main": [
+        [{ "node": "Update 파라미터 파싱", "type": "main", "index": 0 }],
+        [{ "node": "Delete 파라미터 파싱", "type": "main", "index": 0 }]
+      ]
+    },
+    "소스 목록 조회": {
+      "main": [[{ "node": "소스 목록 포맷", "type": "main", "index": 0 }]]
+    },
+    "소스 목록 포맷": {
+      "main": [[{ "node": "응답 (목록)", "type": "main", "index": 0 }]]
+    },
+    "Update 파라미터 파싱": {
+      "main": [[{ "node": "Status 업데이트", "type": "main", "index": 0 }]]
+    },
+    "Status 업데이트": {
+      "main": [[{ "node": "Qdrant Status 동기화", "type": "main", "index": 0 }]]
+    },
+    "Qdrant Status 동기화": {
+      "main": [[{ "node": "Update 응답 구성", "type": "main", "index": 0 }]]
+    },
+    "Update 응답 구성": {
+      "main": [[{ "node": "응답 (Update)", "type": "main", "index": 0 }]]
+    },
+    "Delete 파라미터 파싱": {
+      "main": [[{ "node": "Qdrant 포인트 삭제", "type": "main", "index": 0 }]]
+    },
+    "Qdrant 포인트 삭제": {
+      "main": [[{ "node": "Source DB 삭제", "type": "main", "index": 0 }]]
+    },
+    "Source DB 삭제": {
+      "main": [[{ "node": "Delete 응답 구성", "type": "main", "index": 0 }]]
+    },
+    "Delete 응답 구성": {
+      "main": [[{ "node": "응답 (Delete)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "meta": {
+    "description": "소스 목록 조회(GET /webhook/sources), 상태 변경(POST action=update), 삭제(POST action=delete)를 처리합니다. Qdrant payload와 PostgreSQL을 동기화합니다."
+  }
+}

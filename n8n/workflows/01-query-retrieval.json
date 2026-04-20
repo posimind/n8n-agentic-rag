@@ -1,0 +1,171 @@
+{
+  "name": "01 - Query & Retrieval",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "query",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "webhook-query",
+      "name": "Webhook: /query",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 입력 검증 및 파라미터 추출\nconst body = $input.first().json.body || $input.first().json;\nconst query = body.query;\nconst topK = body.top_k || 5;\n\nif (!query || typeof query !== 'string' || query.trim() === '') {\n  throw new Error('query 파라미터가 필요합니다.');\n}\n\nreturn [{ json: { query: query.trim(), top_k: topK } }];"
+      },
+      "id": "validate-input",
+      "name": "입력 검증",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_HOST }}/api/embeddings",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.EMBEDDING_MODEL }}\",\n  \"prompt\": \"{{ $json.query }}\"\n}",
+        "options": {}
+      },
+      "id": "ollama-embed-query",
+      "name": "Ollama: 쿼리 임베딩",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 임베딩 결과와 쿼리 정보 병합\nconst embedding = $input.first().json.embedding;\nconst query = $('입력 검증').first().json.query;\nconst topK = $('입력 검증').first().json.top_k;\n\nif (!embedding || !Array.isArray(embedding)) {\n  throw new Error('Ollama 임베딩 실패: embedding 필드 없음');\n}\n\nreturn [{ json: { query, top_k: topK, vector: embedding } }];"
+      },
+      "id": "merge-embedding",
+      "name": "임베딩 결과 병합",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://qdrant:6333/collections/knowledge_base/points/search",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"vector\": {{ JSON.stringify($json.vector) }},\n  \"limit\": {{ $json.top_k }},\n  \"with_payload\": true,\n  \"filter\": {\n    \"must\": [\n      { \"key\": \"status\", \"match\": { \"value\": \"active\" } }\n    ]\n  },\n  \"score_threshold\": 0.3\n}",
+        "options": {}
+      },
+      "id": "qdrant-search",
+      "name": "Qdrant: 유사도 검색",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Qdrant 검색 결과를 LLM 프롬프트용으로 포맷팅\nconst results = $input.first().json.result || [];\nconst query = $('입력 검증').first().json.query;\n\nif (results.length === 0) {\n  return [{ json: {\n    query,\n    has_results: false,\n    context: '',\n    raw_results: []\n  }}];\n}\n\n// 검색 결과를 텍스트 블록으로 변환\nconst contextBlocks = results.map((r, i) => {\n  const p = r.payload || {};\n  return `[문서 ${i+1}] (출처: ${p.title || p.url || '불명'}, 유사도: ${r.score?.toFixed(3) || '?'})\\n${p.text || ''}`;\n}).join('\\n\\n---\\n\\n');\n\nreturn [{ json: {\n  query,\n  has_results: true,\n  context: contextBlocks,\n  raw_results: results.map(r => ({\n    score: r.score,\n    source_id: r.payload?.source_id,\n    url: r.payload?.url,\n    title: r.payload?.title,\n    text: r.payload?.text?.substring(0, 200) + '...'\n  }))\n}}];"
+      },
+      "id": "format-context",
+      "name": "검색 결과 포맷팅",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL }}/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.LLM_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.LLM_MODEL }}\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"당신은 기술 문서 검색 도우미입니다. 제공된 문서 컨텍스트에서 사용자 질문과 관련된 정보를 선별하여 답변하세요. 컨텍스트에 없는 내용은 만들어내지 마세요. 각 답변에는 출처(문서 번호, URL)를 명시하세요.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"질문: {{ $json.query }}\\n\\n관련 문서 컨텍스트:\\n{{ $json.context }}\"\n    }\n  ],\n  \"temperature\": 0.1,\n  \"max_tokens\": 2000\n}",
+        "options": {}
+      },
+      "id": "llm-review",
+      "name": "LLM: 결과 검토 및 답변 생성",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 최종 응답 구성\nconst llmResponse = $input.first().json;\nconst rawResults = $('검색 결과 포맷팅').first().json.raw_results;\nconst query = $('입력 검증').first().json.query;\nconst hasResults = $('검색 결과 포맷팅').first().json.has_results;\n\nif (!hasResults) {\n  return [{ json: {\n    success: true,\n    query,\n    answer: '관련 문서를 찾을 수 없습니다. 더 많은 문서를 인덱싱하거나 다른 질문을 시도해 보세요.',\n    sources: [],\n    chunks_found: 0\n  }}];\n}\n\nconst answer = llmResponse.choices?.[0]?.message?.content || '답변 생성 실패';\n\nreturn [{ json: {\n  success: true,\n  query,\n  answer,\n  sources: [...new Set(rawResults.map(r => r.url).filter(Boolean))],\n  chunks_found: rawResults.length,\n  raw_chunks: rawResults\n}}];"
+      },
+      "id": "build-response",
+      "name": "최종 응답 구성",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1960, 300]
+    }
+  ],
+  "connections": {
+    "Webhook: /query": {
+      "main": [[{ "node": "입력 검증", "type": "main", "index": 0 }]]
+    },
+    "입력 검증": {
+      "main": [[{ "node": "Ollama: 쿼리 임베딩", "type": "main", "index": 0 }]]
+    },
+    "Ollama: 쿼리 임베딩": {
+      "main": [[{ "node": "임베딩 결과 병합", "type": "main", "index": 0 }]]
+    },
+    "임베딩 결과 병합": {
+      "main": [[{ "node": "Qdrant: 유사도 검색", "type": "main", "index": 0 }]]
+    },
+    "Qdrant: 유사도 검색": {
+      "main": [[{ "node": "검색 결과 포맷팅", "type": "main", "index": 0 }]]
+    },
+    "검색 결과 포맷팅": {
+      "main": [[{ "node": "LLM: 결과 검토 및 답변 생성", "type": "main", "index": 0 }]]
+    },
+    "LLM: 결과 검토 및 답변 생성": {
+      "main": [[{ "node": "최종 응답 구성", "type": "main", "index": 0 }]]
+    },
+    "최종 응답 구성": {
+      "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "description": "사용자 질문을 받아 Qdrant에서 유사 청크를 검색하고 LLM이 최종 답변을 생성합니다. MCP tool: search_knowledge_base"
+  }
+}

@@ -1,0 +1,6 @@
+.env
+*.env.local
+n8n_data/
+qdrant_data/
+postgres_data/
+ollama_data/

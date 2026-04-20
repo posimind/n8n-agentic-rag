@@ -1,0 +1,263 @@
+{
+  "name": "04 - File Upload",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "문서 업로드",
+        "formDescription": "PDF, DOCX, Markdown, 텍스트, 이미지 파일을 업로드하여 RAG 데이터에 추가합니다.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "파일",
+              "fieldType": "file",
+              "requiredField": true,
+              "multipleFiles": false,
+              "acceptFileTypes": ".pdf,.docx,.md,.txt,.png,.jpg,.jpeg,.gif,.webp"
+            },
+            {
+              "fieldLabel": "제목 (선택)",
+              "fieldType": "text",
+              "requiredField": false
+            }
+          ]
+        },
+        "options": {
+          "respondWithOptions": { "respondWith": "text", "responseText": "업로드 완료! 파일이 인덱싱 중입니다." }
+        }
+      },
+      "id": "form-trigger",
+      "name": "Form Trigger: 파일 업로드",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [200, 300],
+      "webhookId": "file-upload-form"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 파일 타입 감지 및 기본값 처리\nconst formData = $input.first().json;\nconst binaryData = $input.first().binary;\n\nconst fileKey = Object.keys(binaryData || {})[0];\nif (!fileKey) throw new Error('업로드된 파일이 없습니다.');\n\nconst file = binaryData[fileKey];\nconst mimeType = file.mimeType || '';\nconst fileName = file.fileName || fileKey;\nconst title = formData['제목 (선택)'] || fileName;\n\nlet fileType = 'unknown';\nif (mimeType.includes('pdf') || fileName.endsWith('.pdf')) fileType = 'pdf';\nelse if (mimeType.includes('word') || fileName.endsWith('.docx')) fileType = 'docx';\nelse if (mimeType.includes('text') || fileName.match(/\\.(md|txt|markdown)$/i)) fileType = 'text';\nelse if (mimeType.includes('image') || fileName.match(/\\.(png|jpg|jpeg|gif|webp)$/i)) fileType = 'image';\n\nif (fileType === 'unknown') throw new Error(`지원하지 않는 파일 형식: ${mimeType}`);\n\nreturn [{ json: { file_type: fileType, file_name: fileName, title, mime_type: mimeType } }];"
+      },
+      "id": "detect-file-type",
+      "name": "파일 타입 감지",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "rules": [
+            { "outputKey": "pdf", "conditions": { "conditions": [{ "leftValue": "={{ $json.file_type }}", "rightValue": "pdf", "operator": { "type": "string", "operation": "equals" } }] } },
+            { "outputKey": "docx", "conditions": { "conditions": [{ "leftValue": "={{ $json.file_type }}", "rightValue": "docx", "operator": { "type": "string", "operation": "equals" } }] } },
+            { "outputKey": "text", "conditions": { "conditions": [{ "leftValue": "={{ $json.file_type }}", "rightValue": "text", "operator": { "type": "string", "operation": "equals" } }] } },
+            { "outputKey": "image", "conditions": { "conditions": [{ "leftValue": "={{ $json.file_type }}", "rightValue": "image", "operator": { "type": "string", "operation": "equals" } }] } }
+          ]
+        },
+        "options": {}
+      },
+      "id": "switch-file-type",
+      "name": "파일 타입 분기",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {}
+      },
+      "id": "extract-pdf",
+      "name": "PDF 텍스트 추출",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [860, 100]
+    },
+    {
+      "parameters": {
+        "operation": "docx",
+        "options": {}
+      },
+      "id": "extract-docx",
+      "name": "DOCX 텍스트 추출",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [860, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 텍스트 파일 직접 읽기\nconst binaryData = $input.first().binary;\nconst fileKey = Object.keys(binaryData || {})[0];\nconst file = binaryData[fileKey];\nconst text = Buffer.from(file.data, 'base64').toString('utf-8');\n\nreturn [{ json: { text } }];"
+      },
+      "id": "read-text-file",
+      "name": "텍스트 파일 읽기",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.VISION_LLM_BASE_URL }}/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.VISION_LLM_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.VISION_LLM_MODEL }}\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"이 이미지의 모든 내용을 상세히 텍스트로 추출하고 설명해주세요. 텍스트, 차트, 다이어그램, 표, 수식 등이 있으면 모두 포함하세요.\"\n        },\n        {\n          \"type\": \"image_url\",\n          \"image_url\": { \"url\": \"data:{{ $('파일 타입 감지').first().json.mime_type }};base64,{{ $binary.data.data }}\" }\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 2000\n}",
+        "options": {}
+      },
+      "id": "analyze-image",
+      "name": "Vision LLM: 이미지 분석",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [860, 520]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 모든 타입에서 추출된 텍스트를 통합 형식으로 변환\nconst fileData = $('파일 타입 감지').first().json;\nlet text = '';\n\n// 현재 노드에 연결된 입력에 따라 텍스트 추출\nconst input = $input.first();\nif (input.json.text) {\n  text = input.json.text;\n} else if (input.json.choices) {\n  // Vision LLM 응답\n  text = input.json.choices[0]?.message?.content || '';\n} else if (typeof input.json === 'string') {\n  text = input.json;\n}\n\nreturn [{ json: {\n  text: text.trim(),\n  file_name: fileData.file_name,\n  file_type: fileData.file_type,\n  title: fileData.title\n}}];"
+      },
+      "id": "normalize-text",
+      "name": "텍스트 정규화",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 텍스트 청킹 + hash 계산\nconst crypto = require('crypto');\nconst data = $input.first().json;\nconst text = data.text;\n\nif (!text || text.trim().length === 0) {\n  throw new Error('추출된 텍스트가 없습니다.');\n}\n\nconst hash = crypto.createHash('sha256').update(text).digest('hex');\n\nconst chunkSize = 1000;\nconst overlap = 200;\nconst chunks = [];\nlet start = 0;\nwhile (start < text.length) {\n  const chunk = text.slice(start, start + chunkSize).trim();\n  if (chunk.length > 50) chunks.push(chunk);\n  start += chunkSize - overlap;\n}\n\nreturn [{ json: {\n  ...data,\n  content_hash: hash,\n  chunks,\n  total_chunks: chunks.length\n}}];"
+      },
+      "id": "chunk-file",
+      "name": "청킹 + Hash",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": { "value": "sources" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "type": "file",
+            "url": "={{ $json.file_name }}",
+            "title": "={{ $json.title }}",
+            "content_hash": "={{ $json.content_hash }}",
+            "status": "active",
+            "last_checked": "={{ new Date().toISOString() }}",
+            "last_updated": "={{ new Date().toISOString() }}",
+            "metadata": "={{ JSON.stringify({ file_type: $json.file_type, file_name: $json.file_name }) }}"
+          }
+        },
+        "options": { "returnFields": "id" }
+      },
+      "id": "insert-file-source",
+      "name": "Source DB 등록",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1520, 300],
+      "credentials": { "postgres": { "id": "postgres-cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const sourceId = $input.first().json[0]?.id;\nconst data = $('청킹 + Hash').first().json;\n\nreturn data.chunks.map((chunk, i) => ({ json: {\n  source_id: sourceId,\n  chunk_index: i,\n  text: chunk,\n  file_name: data.file_name,\n  title: data.title,\n  file_type: data.file_type\n}}));"
+      },
+      "id": "split-file-chunks",
+      "name": "청크 분리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_HOST }}/api/embeddings",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\"model\": \"{{ $env.EMBEDDING_MODEL }}\", \"prompt\": \"{{ $json.text }}\"}",
+        "options": {}
+      },
+      "id": "embed-file-chunks",
+      "name": "Ollama: 청크 임베딩",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const embedding = $input.first().json.embedding;\nconst chunk = $('청크 분리').item.json;\nreturn [{ json: {\n  point_id: require('crypto').randomUUID(),\n  vector: embedding,\n  ...chunk\n}}];"
+      },
+      "id": "prep-file-point",
+      "name": "Qdrant 포인트 준비",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2180, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const allItems = $input.all();\nconst points = allItems.map(item => ({\n  id: item.json.point_id,\n  vector: item.json.vector,\n  payload: {\n    source_id: item.json.source_id,\n    source_type: 'file',\n    url: item.json.file_name,\n    title: item.json.title,\n    file_type: item.json.file_type,\n    chunk_index: item.json.chunk_index,\n    text: item.json.text,\n    status: 'active',\n    updated_at: new Date().toISOString()\n  }\n}));\n\nreturn [{ json: { points, count: points.length } }];"
+      },
+      "id": "aggregate-file-points",
+      "name": "배치 집계",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2400, 300]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "http://qdrant:6333/collections/knowledge_base/points",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\"points\": {{ JSON.stringify($json.points) }}}",
+        "options": {}
+      },
+      "id": "qdrant-upsert-file",
+      "name": "Qdrant: 포인트 Upsert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2620, 300]
+    }
+  ],
+  "connections": {
+    "Form Trigger: 파일 업로드": {
+      "main": [[{ "node": "파일 타입 감지", "type": "main", "index": 0 }]]
+    },
+    "파일 타입 감지": {
+      "main": [[{ "node": "파일 타입 분기", "type": "main", "index": 0 }]]
+    },
+    "파일 타입 분기": {
+      "main": [
+        [{ "node": "PDF 텍스트 추출", "type": "main", "index": 0 }],
+        [{ "node": "DOCX 텍스트 추출", "type": "main", "index": 0 }],
+        [{ "node": "텍스트 파일 읽기", "type": "main", "index": 0 }],
+        [{ "node": "Vision LLM: 이미지 분석", "type": "main", "index": 0 }]
+      ]
+    },
+    "PDF 텍스트 추출": { "main": [[{ "node": "텍스트 정규화", "type": "main", "index": 0 }]] },
+    "DOCX 텍스트 추출": { "main": [[{ "node": "텍스트 정규화", "type": "main", "index": 0 }]] },
+    "텍스트 파일 읽기": { "main": [[{ "node": "텍스트 정규화", "type": "main", "index": 0 }]] },
+    "Vision LLM: 이미지 분석": { "main": [[{ "node": "텍스트 정규화", "type": "main", "index": 0 }]] },
+    "텍스트 정규화": { "main": [[{ "node": "청킹 + Hash", "type": "main", "index": 0 }]] },
+    "청킹 + Hash": { "main": [[{ "node": "Source DB 등록", "type": "main", "index": 0 }]] },
+    "Source DB 등록": { "main": [[{ "node": "청크 분리", "type": "main", "index": 0 }]] },
+    "청크 분리": { "main": [[{ "node": "Ollama: 청크 임베딩", "type": "main", "index": 0 }]] },
+    "Ollama: 청크 임베딩": { "main": [[{ "node": "Qdrant 포인트 준비", "type": "main", "index": 0 }]] },
+    "Qdrant 포인트 준비": { "main": [[{ "node": "배치 집계", "type": "main", "index": 0 }]] },
+    "배치 집계": { "main": [[{ "node": "Qdrant: 포인트 Upsert", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "meta": {
+    "description": "PDF, DOCX, Markdown, 텍스트, 이미지 파일을 업로드하여 RAG 데이터에 추가합니다."
+  }
+}
